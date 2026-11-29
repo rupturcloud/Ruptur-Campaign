@@ -416,7 +416,8 @@ router.get('/sessions', authMiddleware, async (req: AuthenticatedRequest, res: R
     }
 
     // Retornar todas as sessões atualizadas do banco (SUPERADMIN enxerga toda a frota de qualquer tenant)
-    const updatedSessions = await WhatsAppSessionService.getAllSessions(effectiveTenantId);
+    const returnTenantId = isSuperAdmin ? headerTenantId : (req.tenantId || '__none__');
+    const updatedSessions = await WhatsAppSessionService.getAllSessions(returnTenantId);
     res.json(updatedSessions);
   } catch (error) {
     console.error('Erro ao listar sessões:', error);
@@ -453,7 +454,7 @@ router.get('/sessions/:sessionName', authMiddleware, async (req: AuthenticatedRe
 
 
 // Helper para sincronizar instâncias UAZAPI da conta usando o Admin Token configurado com blindagem multi-tenant
-async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?: string, overrideAdminToken?: string) {
+export async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?: string, overrideAdminToken?: string) {
   const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
   const tenantSlug = tenant?.slug || tenantId;
   const MASTER_TENANT_ID = '69bc1a56-27c8-4173-9aac-c7aba751b8bb';
