@@ -1,3 +1,4 @@
+import { isWhatsAppCdnValid } from '../utils/cdnUtils';
 import { useTenant } from '../contexts/TenantContext';
 import { useState, useEffect } from 'react';
 import toast from 'react-hot-toast';
@@ -201,7 +202,8 @@ function SessionAvatar({
   size?: 'sm' | 'md';
 }) {
   const [imgError, setImgError] = useState(false);
-  const picUrl = session?.profilePicUrl || '';
+  const rawPic = session?.profilePicUrl || '';
+  const picUrl = isWhatsAppCdnValid(rawPic) ? rawPic : '';
   const label = (session?.mePushName || session?.displayName || session?.name || 'WA').trim();
   const initials = label.replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || 'WA';
   const dim = size === 'sm' ? 'w-6 h-6 text-[10px]' : 'w-10 h-10 text-xs';

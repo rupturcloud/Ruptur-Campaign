@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { PrismaClient } from '@prisma/client';
+import { getJwtSecret } from '../utils/jwtSecret';
 
 const prisma = new PrismaClient();
 
@@ -11,8 +12,9 @@ export interface AuthenticatedRequest extends Request {
     nome: string;
     role: string;
     tenantId?: string;
+    tokenExp?: number;
   };
-  tenantId?: string; // For easier access
+  tenantId?: string;
   tenant?: {
     id: string;
     slug: string;
@@ -30,24 +32,29 @@ interface JWTPayload {
   exp?: number;
 }
 
+const TENANT_DISCOVERY_PREFIXES = ['/api/auth/', '/api/tenants', '/api/user-tenants'];
+
 export const authMiddleware = async (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): Promise<void> => {
   try {
-    const token = req.header('Authorization')?.replace('Bearer ', '');
+    const token = req.header('Authorization')?.replace(/^Bearer\s+/i, '').trim();
 
     if (!token) {
       res.status(401).json({
         success: false,
+        code: 'AUTH_TOKEN_MISSING',
         message: 'Token de acesso não fornecido'
       });
       return;
     }
 
-    const jwtSecret = process.env.JWT_SECRET;
-    if (!jwtSecret) {
+    let jwtSecret: string;
+    try {
+      jwtSecret = getJwtSecret();
+    } catch {
       console.error('JWT_SECRET não configurado!');
       res.status(500).json({
         success: false,
@@ -55,9 +62,9 @@ export const authMiddleware = async (
       });
       return;
     }
+
     const decoded = jwt.verify(token, jwtSecret) as JWTPayload;
 
-    // Verificar se o usuário ainda existe e está ativo
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId }
     });
@@ -65,33 +72,25 @@ export const authMiddleware = async (
     if (!user || !user.ativo) {
       res.status(401).json({
         success: false,
+        code: 'AUTH_USER_INACTIVE',
         message: 'Usuário não encontrado ou inativo'
       });
       return;
     }
 
-    // Adicionar dados do usuário à request
     req.user = {
       id: user.id,
       email: user.email,
       nome: user.nome,
       role: user.role,
-      tenantId: decoded.tenantId
+      tenantId: decoded.tenantId,
+      tokenExp: decoded.exp
     };
 
-    // Para SuperAdmin, permitir override do tenantId via header X-Tenant-Id
-    let effectiveTenantId = decoded.tenantId;
-    if (user.role === 'SUPERADMIN') {
-      const headerTenantId = req.header('X-Tenant-Id');
-      if (headerTenantId) {
-        effectiveTenantId = headerTenantId;
-      }
-    }
-
-    // Adicionar tenantId diretamente para fácil acesso
+    const headerTenantId = user.role === 'SUPERADMIN' ? req.header('X-Tenant-Id')?.trim() : undefined;
+    let effectiveTenantId = headerTenantId || decoded.tenantId;
     req.tenantId = effectiveTenantId;
 
-    // Se não é SUPERADMIN ou tem tenantId definido, buscar dados do tenant
     if (effectiveTenantId) {
       const tenant = await prisma.tenant.findUnique({
         where: {
@@ -107,9 +106,35 @@ export const authMiddleware = async (
       });
 
       if (!tenant) {
+        if (user.role === 'SUPERADMIN' && headerTenantId) {
+          const requestPath = req.originalUrl || req.url || '';
+          const isDiscoveryRoute = TENANT_DISCOVERY_PREFIXES.some(prefix => requestPath.startsWith(prefix));
+          if (isDiscoveryRoute) {
+            // Let identity and tenant discovery routes recover from stale localStorage tenant IDs.
+            effectiveTenantId = decoded.tenantId;
+            req.tenantId = effectiveTenantId;
+            if (effectiveTenantId) {
+              const fallbackTenant = await prisma.tenant.findUnique({
+                where: { id: effectiveTenantId, active: true },
+                select: { id: true, slug: true, name: true, active: true }
+              });
+              if (fallbackTenant) req.tenant = fallbackTenant;
+            }
+            next();
+            return;
+          }
+          res.status(400).json({
+            success: false,
+            code: 'INVALID_TENANT_CONTEXT',
+            message: 'Tenant selecionado inválido ou inativo'
+          });
+          return;
+        }
+
         res.status(401).json({
           success: false,
-          message: 'Tenant não encontrado ou inativo'
+          code: 'AUTH_TENANT_INACTIVE',
+          message: 'Tenant do usuário não encontrado ou inativo'
         });
         return;
       }
@@ -122,6 +147,7 @@ export const authMiddleware = async (
     if (error instanceof jwt.TokenExpiredError) {
       res.status(401).json({
         success: false,
+        code: 'AUTH_TOKEN_EXPIRED',
         message: 'Token expirado'
       });
       return;
@@ -130,6 +156,7 @@ export const authMiddleware = async (
     if (error instanceof jwt.JsonWebTokenError) {
       res.status(401).json({
         success: false,
+        code: 'AUTH_TOKEN_INVALID',
         message: 'Token inválido'
       });
       return;

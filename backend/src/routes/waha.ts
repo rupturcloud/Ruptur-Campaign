@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { uazapiService, publicUazapiSession } from '../services/uazapiService';
+import { findStaleUazapiSessionIds, hasSessionSnapshotChanged, shouldRunThrottledAction } from '../services/sessionStability';
 import { Router } from 'express';
 import { WahaSyncService } from '../services/wahaSyncService';
 import { WhatsAppSessionService } from '../services/whatsappSessionService';
@@ -67,6 +68,8 @@ const wahaRequest = async (endpoint: string, options: any = {}) => {
 };
 
 const router = Router();
+const uazapiSyncCooldown = new Map<string, number>();
+const fleetRefreshCooldown = new Map<string, number>();
 
 // Handle Uazapi lifecycle before legacy provider fallbacks.
 router.use('/sessions/:sessionName', authMiddleware, async (req: AuthenticatedRequest, res: Response, next) => {
@@ -90,8 +93,14 @@ router.use('/sessions/:sessionName', authMiddleware, async (req: AuthenticatedRe
       return res.json(publicUazapiSession(updated));
     }
     if (req.method === 'DELETE' && req.path === '/') {
-      if (session.interactiveCampaignEnabled) await uazapiService.configureWebhook(session, true);
+      if (session.interactiveCampaignEnabled) {
+        try { await uazapiService.configureWebhook(session, true); } catch (err) { console.warn('[UazapiDelete] Ignorando falha ao remover webhook de sessão morta:', err); }
+      }
       await prisma.whatsAppSession.delete({ where: { id: session.id } });
+      if (session.tenantId) {
+        uazapiSyncCooldown.delete(session.tenantId);
+        fleetRefreshCooldown.delete(session.tenantId);
+      }
       return res.json({ success: true });
     }
     return res.status(400).json({ error: 'Operação não disponível para conexões Uazapi' });
@@ -112,15 +121,25 @@ router.get('/sessions', authMiddleware, async (req: AuthenticatedRequest, res: R
     // Para Superadmin sem filtro explícito de header, usar o tenant corporativo mestre
     const effectiveTenantId = headerTenantId || req.tenantId || (isSuperAdmin ? MASTER_TENANT_ID : undefined);
 
-    if (effectiveTenantId) {
+    const forceSync = req.query.sync === '1';
+    const forceRefresh = forceSync || req.query.refresh === '1';
+    const qrOnly = req.query.qrOnly === '1';
+    const cooldownKey = effectiveTenantId || 'ALL';
+
+    if (effectiveTenantId && !qrOnly && shouldRunThrottledAction(uazapiSyncCooldown, effectiveTenantId, 60_000, forceSync)) {
       try {
         await syncUazapiAccountForTenant(effectiveTenantId);
       } catch {
         // Ignorar silenciosamente se AdminToken ainda não estiver configurado
       }
     }
+
     const uazapiSessions = await prisma.whatsAppSession.findMany({ where: { provider: 'UAZAPI', ...(effectiveTenantId ? { tenantId: effectiveTenantId } : {}) } });
-    await Promise.all(uazapiSessions.map(async session => {
+    const sessionsToRefresh = qrOnly
+      ? uazapiSessions.filter(s => s.status === 'SCAN_QR_CODE')
+      : (shouldRunThrottledAction(fleetRefreshCooldown, cooldownKey, 25_000, forceRefresh) ? uazapiSessions : []);
+
+    await Promise.all(sessionsToRefresh.map(async session => {
       if (!session.uazapiToken || !session.uazapiHost) return;
       try {
         await uazapiService.refresh(session);
@@ -128,10 +147,13 @@ router.get('/sessions', authMiddleware, async (req: AuthenticatedRequest, res: R
         const isOffline = err?.message?.toLowerCase().includes('disconnected') ||
                           err?.message?.toLowerCase().includes('offline') ||
                           err?.message?.toLowerCase().includes('404');
-        await prisma.whatsAppSession.update({
-          where: { id: session.id },
-          data: { status: isOffline ? 'STOPPED' : 'FAILED' }
-        });
+        const nextStatus = isOffline ? 'STOPPED' : 'FAILED';
+        if (session.status !== nextStatus) {
+          await prisma.whatsAppSession.update({
+            where: { id: session.id },
+            data: { status: nextStatus }
+          });
+        }
       }
     }));
 
@@ -141,7 +163,7 @@ router.get('/sessions', authMiddleware, async (req: AuthenticatedRequest, res: R
       const wahaSessions = await WhatsAppSessionService.getAllSessions(effectiveTenantId);
       const wahaSessionsFiltered = wahaSessions.filter(s => s.provider === 'WAHA');
 
-      if (wahaSessionsFiltered.length > 0) {
+      if (!qrOnly && sessionsToRefresh.length > 0 && wahaSessionsFiltered.length > 0) {
         console.log(`🔄 Atualizando status de ${wahaSessionsFiltered.length} sessões WAHA do tenant...`);
         for (const session of wahaSessionsFiltered) {
           try {
@@ -166,7 +188,7 @@ router.get('/sessions', authMiddleware, async (req: AuthenticatedRequest, res: R
       console.log(`📊 Sessões Quepasa encontradas: ${quepasaSessionsFiltered.length}`, quepasaSessionsFiltered.map(s => s.name));
       console.log(`📊 Config Quepasa - URL: ${quepasaConfig.url ? 'configurada' : 'não configurada'}, Login: ${quepasaConfig.login}, Token: ${quepasaConfig.password ? 'configurado' : 'não configurado'}`);
 
-      if (quepasaConfig.url && quepasaConfig.login) {
+      if (!qrOnly && sessionsToRefresh.length > 0 && quepasaConfig.url && quepasaConfig.login) {
         for (const session of quepasaSessionsFiltered) {
           try {
             console.log(`🔍 Verificando status Quepasa para ${session.name}...`);
@@ -568,9 +590,11 @@ export async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?:
     return { imported: 0, updated: 0, skipped: 0, instances: [] };
   }
 
-  let imported = 0, updated = 0, skipped = 0;
+  let imported = 0, updated = 0, skipped = 0, pruned = 0;
   const results = [];
   const tenantPrefix = tenantId.substring(0, 8);
+  const remoteIdentities = new Set<string>();
+  const remoteNames = new Set<string>();
 
   for (const inst of instances) {
     const instId = String(inst.id || inst.instanceId || inst.name || '').trim();
@@ -592,6 +616,10 @@ export async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?:
 
     const identity = crypto.createHash('sha256').update(`${host}:${instId}`).digest('hex');
     const sessionName = instName.includes(`_${tenantPrefix}`) ? instName : `${displayName}_${tenantPrefix}`;
+    remoteIdentities.add(identity);
+    remoteNames.add(instName);
+    remoteNames.add(displayName);
+    remoteNames.add(sessionName);
 
     // Procurar sessão existente por uazapiInstanceId ou por name
     const existing = await prisma.whatsAppSession.findFirst({
@@ -615,16 +643,23 @@ export async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?:
 
     if (existing) {
       try {
-        await prisma.whatsAppSession.update({
-          where: { id: existing.id },
-          data: {
-            ...statusInfo,
-            displayName,
-            uazapiHost: host,
-            uazapiToken: encryptUazapiToken(instToken),
-            uazapiInstanceId: identity
-          }
-        });
+        const metadataChanged =
+          existing.displayName !== displayName ||
+          existing.uazapiHost !== host ||
+          existing.uazapiInstanceId !== identity ||
+          hasSessionSnapshotChanged(existing, statusInfo);
+        if (metadataChanged) {
+          await prisma.whatsAppSession.update({
+            where: { id: existing.id },
+            data: {
+              ...statusInfo,
+              displayName,
+              uazapiHost: host,
+              uazapiToken: encryptUazapiToken(instToken),
+              uazapiInstanceId: identity
+            }
+          });
+        }
         updated++;
         results.push({ name: existing.displayName || displayName, action: 'updated', status: statusInfo.status });
       } catch (err: any) {
@@ -657,8 +692,25 @@ export async function syncUazapiAccountForTenant(tenantId: string, overrideUrl?:
     }
   }
 
-  console.log(`🔄 Sync UAZAPI concluído: ${imported} importadas, ${updated} atualizadas, ${skipped} ignoradas`);
-  return { imported, updated, skipped, instances: results };
+  // Prune stale UAZAPI ghost rows that no longer exist on the UAZAPI gateway (or allowed kernel fleet)
+  const existingUazapiRows = await prisma.whatsAppSession.findMany({
+    where: { provider: 'UAZAPI', tenantId },
+    select: { id: true, name: true, displayName: true, provider: true, uazapiHost: true, uazapiInstanceId: true }
+  });
+  const staleIds = findStaleUazapiSessionIds(existingUazapiRows, {
+    host,
+    remoteIdentities,
+    remoteNames,
+    allowedNames: isPlatformGateway && !isMasterTenant ? allowedInstanceNames : null
+  });
+  if (staleIds.length > 0) {
+    await prisma.whatsAppSession.deleteMany({ where: { id: { in: staleIds } } });
+    pruned = staleIds.length;
+    console.log(`🧹 Sync UAZAPI removeu ${pruned} instância(s) fantasma(s) desconectadas/inexistentes para tenant ${tenantSlug}`);
+  }
+
+  console.log(`🔄 Sync UAZAPI concluído: ${imported} importadas, ${updated} atualizadas, ${pruned} fantasmas removidas, ${skipped} ignoradas`);
+  return { imported, updated, pruned, skipped, instances: results };
 }
 
 // Sincronizar instâncias UAZAPI da conta (importar novas instâncias automaticamente)

@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { isWhatsAppCdnValid } from '../utils/cdnUtils';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { sortAndNormalizeSessions, sessionsFingerprint, filterSessionsByTab, summarizeSessions, type SessionFilterTab } from '../utils/sessionList';
 import toast from 'react-hot-toast';
 import { Header } from '../components/Header';
 import { Portal } from '../components/Portal';
@@ -82,7 +84,8 @@ function formatConnectionPhone(session: WhatsAppSession): string {
 
 function ConnectionAvatar({ session }: { session: WhatsAppSession }) {
   const [imgError, setImgError] = useState(false);
-  const picUrl = session.profilePicUrl || session.me?.profilePicUrl || '';
+  const rawPic = session.profilePicUrl || session.me?.profilePicUrl || '';
+  const picUrl = isWhatsAppCdnValid(rawPic) ? rawPic : '';
   const label = (session.me?.pushName || session.mePushName || session.displayName || session.name || 'WA').trim();
   const initials = label.replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || 'WA';
   const isWorking = session.status === 'WORKING';
@@ -130,6 +133,14 @@ export function WhatsAppConnectionsPage() {
   const [createSessionModalOpen, setCreateSessionModalOpen] = useState(false);
   const [providerDropdownOpen, setProviderDropdownOpen] = useState(false);
   const [allowedProviders, setAllowedProviders] = useState<string[]>(['WAHA', 'EVOLUTION', 'QUEPASA', 'UAZAPI']);
+  const [filterTab, setFilterTab] = useState<SessionFilterTab>('ALL');
+  const [busySession, setBusySession] = useState<string | null>(null);
+  const inFlightLoadRef = useRef<Promise<void> | null>(null);
+  const lastFingerprintRef = useRef<string>('');
+  const syncingRef = useRef(false);
+  const busySessionRef = useRef<string | null>(null);
+  busySessionRef.current = busySession;
+  syncingRef.current = syncingUazapi;
 
   // Preload das imagens dos provedores para carregamento instantâneo
   useEffect(() => {
@@ -195,23 +206,21 @@ export function WhatsAppConnectionsPage() {
       return;
     }
 
-    // Carregar provedores permitidos
+    lastFingerprintRef.current = '';
     loadAllowedProviders();
+    void loadSessions(true, false);
 
-    // Recarregar sessões quando o tenant mudar
-    loadSessions();
-
-    // Iniciar polling a cada 5 segundos
+    // Polling estabilizado (15s) pausado quando aba oculta, modal aberto ou ação em andamento
     const interval = setInterval(() => {
-      loadSessions(false); // Não mostrar loading durante polling automático
-    }, 5000);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (syncingRef.current || busySessionRef.current) return;
+      void loadSessions(false, false);
+    }, 15000);
 
     return () => {
-      if (interval) {
-        clearInterval(interval);
-      }
+      clearInterval(interval);
     };
-  }, [selectedTenantId, tenantLoading]); // Recarrega quando o tenant mudar ou terminar de carregar
+  }, [selectedTenantId, tenantLoading]);
 
   // Polling para verificar se a conexão foi estabelecida quando o modal QR está aberto
   useEffect(() => {
@@ -221,7 +230,7 @@ export function WhatsAppConnectionsPage() {
 
     const checkConnection = async () => {
       try {
-        const response = await authenticatedFetch('/api/waha/sessions');
+        const response = await authenticatedFetch('/api/waha/sessions?qrOnly=1');
         if (response.ok) {
           const sessions = await response.json();
           const updatedSession = sessions.find((s: any) => s.name === currentQRSession.name);
@@ -266,42 +275,64 @@ export function WhatsAppConnectionsPage() {
     };
   }, [qrModalOpen, currentQRSession]);
 
-  const loadSessions = async (showLoading = true) => {
-    try {
-      if (showLoading) {
-        setLoading(true);
-      }
-      const response = await authenticatedFetch('/api/waha/sessions');
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
-
-      const data = await response.json();
-
-      // Processar dados das sessões incluindo QR code salvo no banco
-      const processedSessions = data.map((session: any) => ({
-        name: session.name,
-        displayName: session.displayName || session.name,
-        status: session.status || 'STOPPED',
-        provider: session.provider || 'WAHA',
-        me: session.me || null,
-        qr: session.qr || null,
-        qrExpiresAt: session.qrExpiresAt ? new Date(session.qrExpiresAt) : undefined
-      }));
-
-      setSessions(processedSessions);
-      if (showLoading) {
-        setLoading(false);
-      }
-    } catch (error) {
-      console.error('Erro ao carregar sessões:', error);
-      if (showLoading) {
-        toast.error('Erro ao carregar sessões WhatsApp');
-        setLoading(false);
+  const loadSessions = useCallback(async (showLoading = true, forceRefresh = false) => {
+    if (inFlightLoadRef.current) {
+      if (!forceRefresh) return inFlightLoadRef.current;
+      try {
+        await inFlightLoadRef.current;
+      } catch {
+        // continuar para atualização manual
       }
     }
-  };
+
+    const task = (async () => {
+      try {
+        if (showLoading) {
+          setLoading(true);
+        }
+        const endpoint = forceRefresh ? '/api/waha/sessions?refresh=1' : '/api/waha/sessions';
+        const response = await authenticatedFetch(endpoint);
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+
+        const data = await response.json();
+
+        const processedSessions: WhatsAppSession[] = sortAndNormalizeSessions(
+          (Array.isArray(data) ? data : []).map((session: any) => ({
+            name: session.name,
+            displayName: session.displayName || session.name,
+            status: session.status || 'STOPPED',
+            provider: session.provider || 'WAHA',
+            me: session.me || null,
+            qr: session.qr || null,
+            qrExpiresAt: session.qrExpiresAt ? new Date(session.qrExpiresAt) : undefined
+          }))
+        );
+
+        const nextFp = sessionsFingerprint(processedSessions);
+        if (nextFp !== lastFingerprintRef.current) {
+          lastFingerprintRef.current = nextFp;
+          setSessions(processedSessions);
+        }
+        if (showLoading) {
+          setLoading(false);
+        }
+      } catch (error) {
+        console.error('Erro ao carregar sessões:', error);
+        if (showLoading) {
+          toast.error('Erro ao carregar sessões WhatsApp');
+          setLoading(false);
+        }
+      } finally {
+        inFlightLoadRef.current = null;
+      }
+    })();
+
+    inFlightLoadRef.current = task;
+    return task;
+  }, [selectedTenantId]);
 
 
   const syncUazapiInstances = async () => {
@@ -312,15 +343,18 @@ export function WhatsAppConnectionsPage() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || 'Erro ao sincronizar');
-      const { imported, updated, skipped } = data;
-      if (imported > 0) {
-        toast.success(`✅ ${imported} instância(s) importada(s) da Uazapi`);
-      } else if (updated > 0) {
-        toast.success(`🔄 ${updated} instância(s) atualizada(s)`);
+      const { imported = 0, updated = 0, pruned = 0, skipped = 0 } = data;
+      const parts: string[] = [];
+      if (imported > 0) parts.push(`${imported} importada(s)`);
+      if (updated > 0) parts.push(`${updated} atualizada(s)`);
+      if (pruned > 0) parts.push(`${pruned} fantasma(s) removida(s)`);
+      if (parts.length > 0) {
+        toast.success(`✅ Uazapi sincronizada: ${parts.join(' · ')}`);
       } else {
-        toast(`Nenhuma instância nova encontrada (${skipped} ignoradas)`);
+        toast(`Instâncias já sincronizadas (${skipped} ignoradas)`);
       }
-      await loadSessions(false);
+      lastFingerprintRef.current = '';
+      await loadSessions(false, true);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Erro ao sincronizar Uazapi');
     } finally {
@@ -427,7 +461,8 @@ export function WhatsAppConnectionsPage() {
     }
 
     try {
-      const response = await authenticatedFetch(`/api/waha/sessions/${sessionName}`, {
+      setBusySession(sessionName);
+      const response = await authenticatedFetch(`/api/waha/sessions/${encodeURIComponent(sessionName)}`, {
         method: 'DELETE'
       });
 
@@ -437,16 +472,20 @@ export function WhatsAppConnectionsPage() {
       }
 
       toast.success('Sessão removida com sucesso');
-      loadSessions();
+      lastFingerprintRef.current = '';
+      await loadSessions(false, false);
     } catch (error) {
       console.error('Erro ao remover sessão:', error);
       toast.error(error instanceof Error ? error.message : 'Erro ao remover sessão');
+    } finally {
+      setBusySession(null);
     }
   };
 
   const restartSession = async (sessionName: string) => {
     try {
-      const response = await authenticatedFetch(`/api/waha/sessions/${sessionName}/restart`, {
+      setBusySession(sessionName);
+      const response = await authenticatedFetch(`/api/waha/sessions/${encodeURIComponent(sessionName)}/restart`, {
         method: 'POST'
       });
 
@@ -464,6 +503,8 @@ export function WhatsAppConnectionsPage() {
     } catch (error) {
       console.error('Erro ao reiniciar sessão:', error);
       toast.error(error instanceof Error ? error.message : 'Erro ao reiniciar sessão');
+    } finally {
+      setBusySession(null);
     }
   };
 
@@ -604,6 +645,12 @@ export function WhatsAppConnectionsPage() {
     }
   };
 
+  const sessionSummary = useMemo(() => summarizeSessions(sessions), [sessions]);
+  const visibleSessions = useMemo(
+    () => sortAndNormalizeSessions(filterSessionsByTab(sessions, filterTab)),
+    [sessions, filterTab]
+  );
+
   if (loading) {
     return (
       <div className="flex items-center justify-center h-96">
@@ -617,7 +664,7 @@ export function WhatsAppConnectionsPage() {
     <>
       <Header
         title="Conexões WhatsApp"
-        subtitle={`${sessions.length} ${sessions.length === 1 ? 'sessão ativa' : 'sessões ativas'}`}
+        subtitle={`${sessionSummary.connected} conectada(s) · ${sessionSummary.total} no total`}
         actions={
           <div className="flex gap-3">
             <button
@@ -627,7 +674,7 @@ export function WhatsAppConnectionsPage() {
               + Nova Sessão
             </button>
             <button
-              onClick={() => loadSessions()}
+              onClick={() => void loadSessions(true, true)}
               className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm font-medium transition-colors"
             >
               Atualizar
@@ -649,17 +696,40 @@ export function WhatsAppConnectionsPage() {
 
       {/* Lista de Sessões */}
       <div className="bg-white rounded-lg shadow">
-        <div className="px-6 py-4 border-b border-gray-200">
-          <h3 className="text-lg font-medium text-gray-900">Sessões Ativas</h3>
+        <div className="px-6 py-4 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-lg font-medium text-gray-900">Instâncias WhatsApp</h3>
+          <div className="inline-flex rounded-lg bg-gray-100 p-1 text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => setFilterTab('ALL')}
+              className={`px-3 py-1 rounded-md transition-colors ${filterTab === 'ALL' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              Todas ({sessionSummary.total})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterTab('CONNECTED')}
+              className={`px-3 py-1 rounded-md transition-colors ${filterTab === 'CONNECTED' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              Conectadas ({sessionSummary.connected})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterTab('DISCONNECTED')}
+              className={`px-3 py-1 rounded-md transition-colors ${filterTab === 'DISCONNECTED' ? 'bg-white text-amber-700 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
+            >
+              Desconectadas / Erro ({sessionSummary.attention})
+            </button>
+          </div>
         </div>
 
-        {sessions.length === 0 ? (
+        {visibleSessions.length === 0 ? (
           <div className="p-6 text-center text-gray-500">
             Nenhuma sessão WhatsApp encontrada. Crie uma nova sessão para começar.
           </div>
         ) : (
           <div className="divide-y divide-gray-200">
-            {sessions.map((session) => (
+            {visibleSessions.map((session) => (
               <div key={session.name} className="p-6 hover:bg-gray-50/60 transition-colors">
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex items-start gap-4 flex-1 min-w-0">
@@ -734,13 +804,15 @@ export function WhatsAppConnectionsPage() {
                     )}
                     <button
                       onClick={() => restartSession(session.name)}
-                      className="px-3 py-1 bg-yellow-600 text-white text-sm rounded-md hover:bg-yellow-700"
+                      disabled={busySession === session.name}
+                      className="px-3 py-1 bg-yellow-600 text-white text-sm rounded-md hover:bg-yellow-700 disabled:opacity-50"
                     >
                       {session.provider === 'UAZAPI' ? 'Reconectar' : 'Reiniciar'}
                     </button>
                     <button
                       onClick={() => deleteSession(session.name)}
-                      className="px-3 py-1 bg-red-600 text-white text-sm rounded-md hover:bg-red-700"
+                      disabled={busySession === session.name}
+                      className="px-3 py-1 bg-red-600 text-white text-sm rounded-md hover:bg-red-700 disabled:opacity-50"
                     >
                       Remover
                     </button>

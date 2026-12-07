@@ -221,7 +221,7 @@ function App() {
       if (!token || typeof token !== 'string') return;
       if (localStorage.getItem('auth_token') === token) return;
       localStorage.setItem('auth_token', token);
-      window.location.reload();
+      window.dispatchEvent(new CustomEvent('ruptur-sso-token', { detail: { token } }));
     };
     window.addEventListener('message', receiveMegaSso);
     return () => window.removeEventListener('message', receiveMegaSso);

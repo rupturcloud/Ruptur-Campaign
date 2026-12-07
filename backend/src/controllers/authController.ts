@@ -5,10 +5,11 @@ import { body, validationResult } from 'express-validator';
 import { PrismaClient } from '@prisma/client';
 import { AuthenticatedRequest } from '../middleware/auth';
 import crypto from 'crypto';
+import { getJwtSecret } from '../utils/jwtSecret';
 
 const prisma = new PrismaClient();
 
-const JWT_SECRET: string = process.env.JWT_SECRET || 'astra-online-secure-key-2024';
+const getSecret = () => getJwtSecret();
 const JWT_EXPIRES_IN: string = process.env.JWT_EXPIRES_IN || '24h';
 
 interface UserResponse {
@@ -23,7 +24,7 @@ interface UserResponse {
 
 const generateToken = (userId: string, email: string, role: string, tenantId?: string): string => {
   const payload = { userId, email, role, tenantId };
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
+  return jwt.sign(payload, getSecret(), { expiresIn: JWT_EXPIRES_IN } as jwt.SignOptions);
 };
 
 const sanitizeUser = (user: any): UserResponse => {
@@ -378,11 +379,18 @@ export const verifyToken = async (req: AuthenticatedRequest, res: Response): Pro
       return;
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
+    const shouldRefresh = typeof req.user.tokenExp === 'number' && (req.user.tokenExp - nowSec) < 12 * 3600;
+    const refreshedToken = shouldRefresh
+      ? generateToken(req.user.id, req.user.email, req.user.role, req.user.tenantId)
+      : undefined;
+
     res.json({
       success: true,
       message: 'Token válido',
       data: {
-        user: req.user
+        user: req.user,
+        ...(refreshedToken ? { refreshedToken } : {})
       }
     });
   } catch (error) {
