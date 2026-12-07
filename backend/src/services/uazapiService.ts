@@ -2,6 +2,8 @@ import { PrismaClient, WhatsAppSession } from '@prisma/client';
 import crypto from 'crypto';
 import { UazapiClient, encryptUazapiToken, decryptUazapiToken, normalizeUazapiStatus, normalizeUazapiHost } from './uazapiClient';
 import { settingsService } from './settingsService';
+import { checkUazapiHybridContact } from './whatsappTarget';
+import { hasSessionSnapshotChanged } from './sessionStability';
 const prisma = new PrismaClient();
 export function publicUazapiSession(s: WhatsAppSession) {
   return { name: s.name, displayName: s.displayName, status: s.status, provider: s.provider,
@@ -58,7 +60,11 @@ export const uazapiService = {
   },
   async refresh(session: WhatsAppSession, connect = false) {
     const data = await this.client(session).request(connect ? '/instance/connect' : '/instance/status', connect ? 'POST' : 'GET', connect ? { browser: 'auto' } : undefined);
-    const updated = await prisma.whatsAppSession.update({ where: { id: session.id }, data: normalizeUazapiStatus(data) });
+    const nextSnapshot = normalizeUazapiStatus(data);
+    if (!connect && !hasSessionSnapshotChanged(session, nextSnapshot)) {
+      return publicUazapiSession(session);
+    }
+    const updated = await prisma.whatsAppSession.update({ where: { id: session.id }, data: nextSnapshot });
     return publicUazapiSession(updated);
   },
   async configureWebhook(session: WhatsAppSession, remove = false) {
@@ -81,6 +87,6 @@ export const uazapiService = {
     return this.client(session).sendComposition(phone, composition);
   },
   async checkContact(name: string, phone: string, tenantId?: string) {
-    return this.client(await this.session(name, tenantId)).checkContact(phone);
+    return checkUazapiHybridContact(this.client(await this.session(name, tenantId)), phone);
   }
 };

@@ -12,6 +12,7 @@ import { websocketService } from './websocketService';
 import { automationService, TriggerType } from './automationService';
 import { sessionBreaker, retryBudget, decideOnFailure } from './dispatchGuard';
 import { fleetIntegrationService } from './fleetIntegrationService';
+import { buildPhoneSearchVariants } from './whatsappTarget';
 
 const prisma = new PrismaClient();
 
@@ -327,11 +328,8 @@ class CampaignSchedulerService {
       const contentWithSelectedVariation = variationResult.processedContent;
       selectedVariationInfo = variationResult.variationInfo;
 
-      // VERIFICAR SE ESTE CONTATO/TELEFONE JÁ FOI PROCESSADO NESTA CAMPANHA (normalizando dígitos)
-      const rawDigits = String(message.contactPhone || '').replace(/\D/g, '');
-      const phoneVariants = rawDigits
-        ? Array.from(new Set([message.contactPhone, rawDigits, `+${rawDigits}`]))
-        : [message.contactPhone];
+      // VERIFICAR SE ESTE CONTATO/TELEFONE JÁ FOI PROCESSADO NESTA CAMPANHA (preservando @lid distinto de telefone)
+      const phoneVariants = buildPhoneSearchVariants(message.contactPhone);
       const alreadyProcessed = await prisma.campaignMessage.findFirst({
         where: {
           campaignId: campaign.id,
@@ -467,7 +465,23 @@ class CampaignSchedulerService {
         return;
       }
 
-      if (provider === 'EVOLUTION') {
+      if (provider === 'UAZAPI') {
+        const resolvedDigits = contactCheck.resolvedPhone;
+        const resolvedTarget = resolvedDigits || contactCheck.validPhone || message.contactPhone;
+        if (resolvedDigits && resolvedDigits !== message.contactPhone) {
+          await prisma.campaignMessage.update({
+            where: { id: message.id },
+            data: { contactPhone: resolvedDigits }
+          }).catch(() => {});
+          if (message.contactId) {
+            await prisma.contact.updateMany({
+              where: { id: message.contactId },
+              data: { telefone: resolvedDigits }
+            }).catch(() => {});
+          }
+        }
+        console.log(`✅ Contact ${message.contactPhone} exists on UAZAPI. Using target: ${contactCheck.validPhone || resolvedTarget}`);
+      } else if (provider === 'EVOLUTION') {
         console.log(`✅ Contact ${message.contactPhone} exists on Evolution. Using validated phone: ${contactCheck.validPhone}`);
       } else if (provider === 'QUEPASA') {
         console.log(`✅ Contact ${message.contactPhone} exists on Quepasa. Using validated phone: ${contactCheck.validPhone}`);

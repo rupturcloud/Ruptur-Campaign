@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { PrismaClient } from '@prisma/client';
 import { AuthenticatedRequest } from '../middleware/auth';
 import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../utils/jwtSecret';
 
 const prisma = new PrismaClient();
 
@@ -103,10 +104,7 @@ export class UserTenantController {
       // SUPERADMIN pode acessar qualquer tenant
       if (req.user.role === 'SUPERADMIN') {
         // Gerar novo token com o novo tenantId
-        const jwtSecret = process.env.JWT_SECRET;
-        if (!jwtSecret) {
-          throw new Error('JWT_SECRET não configurado');
-        }
+        const jwtSecret = getJwtSecret();
 
         const newToken = jwt.sign(
           {
@@ -143,10 +141,7 @@ export class UserTenantController {
       }
 
       // Gerar novo token com o novo tenantId
-      const jwtSecret = process.env.JWT_SECRET;
-      if (!jwtSecret) {
-        throw new Error('JWT_SECRET não configurado');
-      }
+      const jwtSecret = getJwtSecret();
 
       const newToken = jwt.sign(
         {

@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
@@ -78,6 +79,7 @@ export function GroupsPage() {
   const [loading, setLoading] = useState(false);
   const [syncingSessionId, setSyncingSessionId] = useState<string | null>(null);
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [skippedLids, setSkippedLids] = useState<number>(0);
   const [listName, setListName] = useState('');
   const [saveList, setSaveList] = useState(true);
   const [addContacts, setAddContacts] = useState(true);
@@ -220,7 +222,17 @@ export function GroupsPage() {
       setListName(defaultName);
       setTag(defaultName);
       setStep(4);
-      toast.success(`${result.total || extractedLeads.length} leads únicos extraídos e higienizados!`);
+      if (result.skippedLids) {
+        setSkippedLids(Number(result.skippedLids));
+        toast(`🔒 ${result.skippedLids} membros com privacidade oculta (@lid) desconsiderados para evitar falhas de disparo.`, { duration: 7000 });
+      } else {
+        setSkippedLids(0);
+      }
+      if (result.warning && extractedLeads.length === 0) {
+        toast.error(result.warning, { duration: 9000 });
+      } else {
+        toast.success(`${result.total || extractedLeads.length} leads únicos extraídos e higienizados!`);
+      }
       await load();
     } catch (e) {
       toast.error((e as Error).message);
@@ -291,6 +303,93 @@ export function GroupsPage() {
     setSaveList(true);
     setAddContacts(true);
     setTag('');
+  };
+
+
+  const exportDirectLeads = (format: 'xlsx' | 'csv' | 'txt') => {
+    if (!leads.length) {
+      toast.error('Nenhum lead disponível para exportação.');
+      return;
+    }
+
+    const now = new Date();
+    const dateFormatted = now.toISOString().split('T')[0];
+    const timestampStr = now.toLocaleDateString('pt-BR').replace(/\//g, '-') + '_' + now.toTimeString().slice(0, 5).replace(/:/g, '');
+    const filenameBase = `leads_extraidos_${listName.trim().replace(/[^a-zA-Z0-9_-]/g, '_') || 'ruptur'}_${timestampStr}`;
+
+    if (format === 'txt') {
+      const content = leads.map(l => l.telefone).filter(Boolean).join('\n');
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filenameBase}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success(`${leads.length} telefones exportados em TXT!`);
+      return;
+    }
+
+    // Modelo oficial padronizado de importação de contatos do Ruptur
+    const rows = leads.map(l => ({
+      telefone: l.telefone,
+      nome: l.nome || '',
+      email: '',
+      observacoes: `Extraído via Ruptur Group Harvester - Grupo: ${l.groupName || 'WhatsApp'}`,
+      origem: 'WhatsApp Grupos',
+      grupo: l.groupName || '',
+      data_extracao: dateFormatted
+    }));
+
+    if (format === 'csv') {
+      const headers = ['telefone', 'nome', 'email', 'observacoes', 'origem', 'grupo', 'data_extracao'];
+      const escapeCsv = (val: any) => {
+        const str = String(val ?? '');
+        if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+          return `"${str.replace(/"/g, '""')}"`;
+        }
+        return str;
+      };
+      const csvLines = [
+        headers.join(','),
+        ...rows.map(r => headers.map(h => escapeCsv((r as any)[h])).join(','))
+      ];
+      // \uFEFF é o Byte Order Mark (BOM) UTF-8 essencial para o Excel no Windows/Mac abrir sem caracteres quebrados
+      const blob = new Blob(['\uFEFF' + csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${filenameBase}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast.success(`${leads.length} leads exportados no modelo padrão CSV!`);
+      return;
+    }
+
+    if (format === 'xlsx') {
+      const ws = XLSX.utils.json_to_sheet(rows, {
+        header: ['telefone', 'nome', 'email', 'observacoes', 'origem', 'grupo', 'data_extracao']
+      });
+      // Largura amigável das colunas
+      ws['!cols'] = [
+        { wch: 18 }, // telefone
+        { wch: 25 }, // nome
+        { wch: 22 }, // email
+        { wch: 35 }, // observacoes
+        { wch: 18 }, // origem
+        { wch: 25 }, // grupo
+        { wch: 15 }  // data_extracao
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Leads Extraídos');
+      XLSX.writeFile(wb, `${filenameBase}.xlsx`);
+      toast.success(`${leads.length} leads exportados no modelo padrão Excel (.xlsx)!`);
+      return;
+    }
   };
 
   const exportList = async (id: string, nome: string, format: string) => {
@@ -999,8 +1098,78 @@ export function GroupsPage() {
                   ✅ <b>{leads.length.toLocaleString('pt-BR')} leads únicos extraídos com sucesso!</b> Todos os números foram higienizados e desduplicados.
                 </div>
 
+                {skippedLids > 0 && (
+                  <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900 flex items-start gap-3">
+                    <span className="text-lg">🔒</span>
+                    <div>
+                      <b className="text-amber-950 font-semibold text-sm">
+                        {skippedLids.toLocaleString('pt-BR')} membros com privacidade oculta do WhatsApp (@lid) foram filtrados
+                      </b>
+                      <p className="mt-1 text-amber-800 leading-relaxed">
+                        O WhatsApp mascara o número de participantes em Comunidades de Avisos e Grupos Fechados com identificadores <code>@lid</code>. Para proteger a reputação do seu chip e evitar erros de disparo ("Número não existe no WhatsApp"), esses membros foram automaticamente descartados, garantindo que apenas telefones reais válidos entrem na sua lista.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* NOVO BLOCO: EXPORTAÇÃO IMEDIATA / DOWNLOAD DIRETO */}
+                <div className="mb-6 rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-blue-50/50 p-5 shadow-sm">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-indigo-100">
+                    <div>
+                      <h4 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
+                        <span>📥</span> Exportação Direta · Baixar Documento Agora
+                      </h4>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Deseja apenas salvar o arquivo no seu computador sem registrar na base de contatos ou campanhas?
+                        Gere e baixe imediatamente no <b>modelo oficial de importação do Ruptur</b>:
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center gap-1.5 self-start sm:self-auto rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-bold text-emerald-800">
+                      ✨ Pronto para uso
+                    </span>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => exportDirectLeads('xlsx')}
+                      className="flex items-center justify-center gap-2.5 rounded-xl border border-emerald-600/30 bg-emerald-600 hover:bg-emerald-700 text-white p-3 text-xs font-semibold shadow-sm transition hover:shadow cursor-pointer"
+                    >
+                      <span className="text-base">📊</span>
+                      <div className="text-left">
+                        <div className="font-bold">Baixar Excel (.xlsx)</div>
+                        <div className="text-[10px] text-emerald-100 font-normal">Planilha formatada oficial</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => exportDirectLeads('csv')}
+                      className="flex items-center justify-center gap-2.5 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 text-indigo-950 p-3 text-xs font-semibold shadow-sm transition hover:shadow cursor-pointer"
+                    >
+                      <span className="text-base">📄</span>
+                      <div className="text-left">
+                        <div className="font-bold">Baixar CSV (.csv)</div>
+                        <div className="text-[10px] text-slate-500 font-normal">UTF-8 com BOM para Excel</div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => exportDirectLeads('txt')}
+                      className="flex items-center justify-center gap-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 p-3 text-xs font-semibold shadow-sm transition hover:shadow cursor-pointer"
+                    >
+                      <span className="text-base">📋</span>
+                      <div className="text-left">
+                        <div className="font-bold">Apenas Telefones (.txt)</div>
+                        <div className="text-[10px] text-slate-500 font-normal">Lista linha a linha limpa</div>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
                 <h3 className="mb-3 text-base font-semibold text-slate-900">
-                  4. Como você deseja salvar e utilizar esses leads?
+                  4. Ou, se preferir salvar na plataforma Ruptur Cloud:
                 </h3>
 
                 <div className="space-y-3">
@@ -1062,16 +1231,26 @@ export function GroupsPage() {
                   </button>
                   <div className="flex flex-wrap gap-2">
                     <button
+                      type="button"
+                      onClick={() => {
+                        exportDirectLeads('xlsx');
+                      }}
+                      className="rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-950 px-4 py-2.5 text-xs font-semibold shadow-sm transition flex items-center gap-1.5 cursor-pointer"
+                      title="Baixar planilha Excel (.xlsx) imediatamente no modelo padrão oficial sem salvar em contatos ou campanhas"
+                    >
+                      <span>📥</span> Baixar Planilha Direta (.xlsx)
+                    </button>
+                    <button
                       onClick={() => finishExtraction(false)}
                       disabled={loading || (!saveList && !addContacts)}
-                      className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                     >
                       💾 Apenas Salvar Lista / Categoria
                     </button>
                     <button
                       onClick={() => finishExtraction(true)}
                       disabled={loading}
-                      className="rounded-lg bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+                      className="rounded-lg bg-emerald-600 px-5 py-2.5 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                     >
                       🚀 Salvar e Criar Campanha de Disparo Agora
                     </button>

@@ -65,7 +65,13 @@ export function TenantProvider({ children }: { children: ReactNode }) {
     }
 
     try {
-      const response = await authenticatedFetch('/api/tenants');
+      const token = localStorage.getItem('auth_token');
+      const response = await fetch('/api/tenants', {
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
       if (response.ok) {
         const data = await response.json();
         const tenantsArray = data.tenants || [];

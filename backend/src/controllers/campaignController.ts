@@ -8,30 +8,19 @@ import { uazapiService } from '../services/uazapiService';
 import { sessionBreaker, classifyDispatchError } from '../services/dispatchGuard';
 import { fleetIntegrationService } from '../services/fleetIntegrationService';
 import { syncUazapiAccountForTenant } from '../routes/waha';
+import { parseManualTargets, targetDedupKey, buildPhoneSearchVariants } from '../services/whatsappTarget';
 
 const prisma = new PrismaClient();
 
 function parseManualPhones(value: unknown): string[] {
-  if (typeof value !== 'string') return [];
-  const normalized = value.replace(/\\r\\n|\\n|\\r|\r\n|\r/g, '\n');
-  const tokens = normalized.split(/[\s,;]+/).map(item => item.trim()).filter(Boolean);
-  const phones: string[] = [];
-  for (const token of tokens) {
-    const phone = token.replace(/\D/g, '');
-    if (!phone) continue;
-    if (phone.length < 8 || phone.length > 15) {
-      throw new Error(`Número inválido: ${token}. Use DDI e somente números, por exemplo 5511999999999.`);
-    }
-    if (!phones.includes(phone)) phones.push(phone);
-  }
-  return phones;
+  return parseManualTargets(value);
 }
 
 // Validation rules
 
 // Ordena contatos: contatos manuais têm prioridade máxima (-1, enviados primeiro),
 // seguidos pelas listas na ordem de targetTags (0, 1, 2...).
-// Em caso de telefone duplicado (normalizado por dígitos), prevalece a maior prioridade (menor índice),
+// Em caso de destino duplicado (preservando @lid distinto de telefone), prevalece a maior prioridade (menor índice),
 // preservando id/nome cadastrados quando existentes.
 function orderContactsByTagPriority(
   filteredContacts: Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }>,
@@ -55,7 +44,7 @@ function orderContactsByTagPriority(
 
   const byPhone = new Map<string, any>();
   for (const contact of withPriority) {
-    const phoneKey = String(contact.telefone || '').replace(/\D/g, '') || contact.telefone;
+    const phoneKey = targetDedupKey(contact.telefone);
     if (!byPhone.has(phoneKey)) {
       byPhone.set(phoneKey, { ...contact });
     } else {
@@ -69,6 +58,38 @@ function orderContactsByTagPriority(
     }
   }
   return [...byPhone.values()];
+}
+
+// Resolve listas selecionadas e contatos manuais (telefone, @lid ou @s.whatsapp.net) de forma unificada
+async function resolveCampaignTargetContacts(
+  activeTags: string[],
+  parsedManualPhones: string[],
+  tenantId?: string | null
+) {
+  const filteredContacts = activeTags.length > 0
+    ? await prisma.contact.findMany({
+        where: { categoriaId: { in: activeTags } },
+        select: { id: true, nome: true, telefone: true, categoriaId: true }
+      })
+    : [];
+
+  const manualContacts = [] as Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }>;
+  for (const phone of parsedManualPhones || []) {
+    const phoneVariants = buildPhoneSearchVariants(phone);
+    const existing = await prisma.contact.findFirst({
+      where: tenantId
+        ? { OR: [{ tenantId, telefone: { in: phoneVariants } }, { telefone: { in: phoneVariants } }] }
+        : { telefone: { in: phoneVariants } },
+      select: { id: true, nome: true, telefone: true, categoriaId: true }
+    });
+    manualContacts.push(existing ? existing : { id: null, nome: `Lead ${phone}`, telefone: phone, categoriaId: null });
+  }
+
+  return {
+    filteredContacts,
+    manualContacts,
+    orderedContacts: orderContactsByTagPriority(filteredContacts, manualContacts, activeTags)
+  };
 }
 
 // Atualiza a prioridade das mensagens PENDING conforme a nova ordem das listas
@@ -354,36 +375,10 @@ export const createCampaign = async (req: AuthenticatedRequest, res: Response) =
     let campaignContacts: Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }> = [];
 
     if (!isDraft || (targetTags && targetTags.length > 0) || (parsedManualPhones && parsedManualPhones.length > 0)) {
-      // Buscar contatos que pertencem às categorias selecionadas (categoriaId já é UUID único da lista)
-      const whereContacts: any = {
-        categoriaId: { in: targetTags }
-      };
-
-      const filteredContacts = await prisma.contact.findMany({
-        where: targetTags && targetTags.length > 0 ? whereContacts : { id: '__none__' },
-        select: {
-          id: true,
-          nome: true,
-          telefone: true,
-          categoriaId: true
-        }
-      });
-
+      const resolved = await resolveCampaignTargetContacts(targetTags || [], parsedManualPhones || [], tenantId);
+      campaignContacts = resolved.orderedContacts;
       console.log(`📊 Categorias selecionadas:`, targetTags);
-      const manualContacts = [] as Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }>;
-      for (const phone of parsedManualPhones || []) {
-        const phoneVariants = [phone, `+${phone}`];
-        const existing = await prisma.contact.findFirst({
-          where: tenantId
-            ? { OR: [{ tenantId, telefone: { in: phoneVariants } }, { telefone: { in: phoneVariants } }] }
-            : { telefone: { in: phoneVariants } },
-          select: { id: true, nome: true, telefone: true, categoriaId: true }
-        });
-        manualContacts.push(existing ? existing : { id: null, nome: `Lead ${phone}`, telefone: phone, categoriaId: null });
-      }
-      // Ordenar pela prioridade (manuais primeiro = -1, seguidos pelas listas = 0, 1...) e deduplicar
-      campaignContacts = orderContactsByTagPriority(filteredContacts, manualContacts, targetTags || []);
-      console.log(`📊 Contatos encontrados com categorias:`, filteredContacts.length, '· manuais:', manualContacts.length);
+      console.log(`📊 Contatos encontrados com categorias:`, resolved.filteredContacts.length, '· manuais:', resolved.manualContacts.length);
 
       if (!isDraft && campaignContacts.length === 0) {
         return res.status(400).json({ error: 'Nenhum contato encontrado e nenhum número manual informado' });
@@ -574,26 +569,7 @@ export const updateCampaign = async (req: AuthenticatedRequest, res: Response) =
         ? targetTags
         : JSON.parse(existing.targetTags || '[]');
 
-      const filteredContacts = activeTags.length > 0
-        ? await prisma.contact.findMany({
-            where: { categoriaId: { in: activeTags } },
-            select: { id: true, nome: true, telefone: true, categoriaId: true }
-          })
-        : [];
-
-      const manualContacts = [] as Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }>;
-      for (const phone of parsedManualPhones) {
-        const phoneVariants = [phone, `+${phone}`];
-        const found = await prisma.contact.findFirst({
-          where: tenantId
-            ? { OR: [{ tenantId, telefone: { in: phoneVariants } }, { telefone: { in: phoneVariants } }] }
-            : { telefone: { in: phoneVariants } },
-          select: { id: true, nome: true, telefone: true, categoriaId: true }
-        });
-        manualContacts.push(found ? found : { id: null, nome: `Lead ${phone}`, telefone: phone, categoriaId: null });
-      }
-
-      const newContacts = orderContactsByTagPriority(filteredContacts, manualContacts, activeTags);
+      const { orderedContacts: newContacts } = await resolveCampaignTargetContacts(activeTags, parsedManualPhones, tenantId);
 
       if (newContacts.length > 0) {
         const willRestartFromZero =
@@ -622,7 +598,7 @@ export const updateCampaign = async (req: AuthenticatedRequest, res: Response) =
           }
         } else {
           // Preservar envios já concluídos (SENT) que continuam na seleção e atualizar todos os pendentes/novos
-          const normPhone = (p: string) => String(p || '').replace(/\D/g, '') || p;
+          const normPhone = (p: string) => targetDedupKey(p);
           const newPhonesSet = new Set(newContacts.map(c => normPhone(c.telefone)));
           const existingSent = await prisma.campaignMessage.findMany({
             where: { campaignId: id, status: 'SENT' },
@@ -672,7 +648,7 @@ export const updateCampaign = async (req: AuthenticatedRequest, res: Response) =
               await prisma.campaignMessage.updateMany({
                 where: {
                   campaignId: id,
-                  contactPhone: { in: [contact.telefone, pKey, `+${pKey}`] },
+                  contactPhone: { in: buildPhoneSearchVariants(contact.telefone) },
                   status: 'SENT'
                 },
                 data: {
@@ -972,26 +948,7 @@ export const toggleCampaign = async (req: AuthenticatedRequest, res: Response) =
         }
       }
 
-      const filteredContacts = activeTags.length > 0
-        ? await prisma.contact.findMany({
-            where: { categoriaId: { in: activeTags } },
-            select: { id: true, nome: true, telefone: true, categoriaId: true }
-          })
-        : [];
-
-      const manualContacts = [] as Array<{ id: string | null; nome: string; telefone: string; categoriaId: string | null }>;
-      for (const phone of parsedManualPhones) {
-        const phoneVariants = [phone, `+${phone}`];
-        const found = await prisma.contact.findFirst({
-          where: tenantId
-            ? { OR: [{ tenantId, telefone: { in: phoneVariants } }, { telefone: { in: phoneVariants } }] }
-            : { telefone: { in: phoneVariants } },
-          select: { id: true, nome: true, telefone: true, categoriaId: true }
-        });
-        manualContacts.push(found ? found : { id: null, nome: `Lead ${phone}`, telefone: phone, categoriaId: null });
-      }
-
-      const newContacts = orderContactsByTagPriority(filteredContacts, manualContacts, activeTags);
+      const { orderedContacts: newContacts } = await resolveCampaignTargetContacts(activeTags, parsedManualPhones, tenantId);
 
       let finalTotalContacts = newContacts.length;
       if (newContacts.length > 0) {

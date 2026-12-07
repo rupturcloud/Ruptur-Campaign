@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode } from 'react';
 import toast from 'react-hot-toast';
+import { createSessionFetchInterceptor, verifySessionToken } from '../utils/sessionGuard';
 
 interface User {
   id: string;
@@ -7,6 +8,7 @@ interface User {
   email: string;
   role: string;
   ativo: boolean;
+  tenantId?: string;
   ultimoLogin?: string | null;
   criadoEm: string;
 }
@@ -18,7 +20,7 @@ interface AuthContextType {
   isLoading: boolean;
   login: (email: string, senha: string) => Promise<boolean>;
   logout: () => void;
-  checkAuth: () => Promise<boolean>;
+  checkAuth: (overrideToken?: string | null) => Promise<boolean>;
   setUser: (user: User | null) => void;
   setToken: (token: string) => void;
 }
@@ -30,35 +32,134 @@ interface AuthProviderProps {
 }
 
 const API_BASE_URL = '/api';
+const CACHED_USER_KEY = 'ruptur_campaign_cached_user';
+
+function readCachedUser(): User | null {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.id === 'string') return parsed as User;
+    }
+  } catch {}
+  return null;
+}
 
 export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(localStorage.getItem('auth_token'));
+  const [token, setTokenState] = useState<string | null>(() => localStorage.getItem('auth_token'));
+  const [user, setUserState] = useState<User | null>(() =>
+    localStorage.getItem('auth_token') ? readCachedUser() : null
+  );
   const [isLoading, setIsLoading] = useState(true);
 
+  const tokenRef = useRef<string | null>(token);
+  tokenRef.current = token;
+  const userRef = useRef<User | null>(user);
+  userRef.current = user;
+  const verifySeqRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const originalFetchRef = useRef<typeof fetch>(window.fetch.bind(window));
+
+  const setUser = useCallback((nextUser: User | null) => {
+    userRef.current = nextUser;
+    setUserState(nextUser);
+    try {
+      if (nextUser) {
+        localStorage.setItem(CACHED_USER_KEY, JSON.stringify(nextUser));
+      } else {
+        localStorage.removeItem(CACHED_USER_KEY);
+      }
+    } catch {}
+  }, []);
+
+  const setToken = useCallback((newToken: string) => {
+    tokenRef.current = newToken;
+    setTokenState(newToken);
+    try {
+      localStorage.setItem('auth_token', newToken);
+    } catch {}
+  }, []);
+
   const isAuthenticated = !!user && !!token;
+  const isAuthenticatedRef = useRef(isAuthenticated);
+  isAuthenticatedRef.current = isAuthenticated;
 
-  // Interceptar requisições para adicionar token
-  const apiRequest = async (url: string, options: RequestInit = {}): Promise<Response> => {
-    const headers: HeadersInit = {
-      'Content-Type': 'application/json',
-      ...options.headers,
-    };
+  const logout = useCallback((silent = false) => {
+    verifySeqRef.current += 1;
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    tokenRef.current = null;
+    userRef.current = null;
+    setUserState(null);
+    setTokenState(null);
+    try {
+      localStorage.removeItem('auth_token');
+      localStorage.removeItem(CACHED_USER_KEY);
+    } catch {}
+    if (!silent) {
+      toast.success('Logout realizado com sucesso!');
+    }
+  }, []);
 
-    if (token) {
-      (headers as Record<string, string>).Authorization = `Bearer ${token}`;
+  const logoutSilentRef = useRef(() => logout(true));
+  logoutSilentRef.current = () => logout(true);
+
+  const checkAuth = useCallback(async (overrideToken?: string | null): Promise<boolean> => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    const activeToken = overrideToken !== undefined ? overrideToken : tokenRef.current;
+    if (!activeToken) {
+      setIsLoading(false);
+      return false;
     }
 
-    return fetch(`${API_BASE_URL}${url}`, {
-      ...options,
-      headers,
-    });
-  };
+    const seq = ++verifySeqRef.current;
+    const result = await verifySessionToken<User>(
+      originalFetchRef.current,
+      activeToken,
+      API_BASE_URL
+    );
+
+    // Ignore stale verification responses superseded by a newer SSO token or logout
+    if (seq !== verifySeqRef.current) {
+      return Boolean(userRef.current && tokenRef.current);
+    }
+
+    if (result.status === 'valid') {
+      if (result.refreshedToken) {
+        setToken(result.refreshedToken);
+      }
+      setUser(result.user);
+      setIsLoading(false);
+      return true;
+    }
+
+    if (result.status === 'invalid') {
+      logout(true);
+      setIsLoading(false);
+      return false;
+    }
+
+    // Transient backend/network failure: preserve token & cached user, retry in background
+    const cached = userRef.current || readCachedUser();
+    if (cached) {
+      setUser(cached);
+    }
+    setIsLoading(false);
+    retryTimerRef.current = setTimeout(() => {
+      void checkAuth();
+    }, 5000);
+    return Boolean(cached);
+  }, [logout, setToken, setUser]);
 
   const login = async (email: string, senha: string): Promise<boolean> => {
     try {
       setIsLoading(true);
-      const response = await fetch(`${API_BASE_URL}/auth/login`, {
+      const response = await originalFetchRef.current(`${API_BASE_URL}/auth/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -74,10 +175,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       }
 
       const { token: newToken, user: userData } = data.data;
-
+      verifySeqRef.current += 1;
       setToken(newToken);
       setUser(userData);
-      localStorage.setItem('auth_token', newToken);
 
       toast.success('Login realizado com sucesso!');
       return true;
@@ -90,63 +190,43 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     }
   };
 
-  const logout = () => {
-    setUser(null);
-    setToken(null);
-    localStorage.removeItem('auth_token');
-    toast.success('Logout realizado com sucesso!');
-  };
-
-  const checkAuth = async (): Promise<boolean> => {
-    if (!token) {
-      setIsLoading(false);
-      return false;
-    }
-
-    try {
-      const response = await apiRequest('/auth/verify');
-
-      if (!response.ok) {
-        logout();
-        return false;
-      }
-
-      const data = await response.json();
-      setUser(data.data.user);
-      return true;
-    } catch (error) {
-      console.error('Erro ao verificar autenticação:', error);
-      logout();
-      return false;
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   useEffect(() => {
-    checkAuth();
-  }, []);
-
-  // Interceptar respostas 401 da API para fazer logout automático
-  useEffect(() => {
-    const originalFetch = window.fetch;
-
-    window.fetch = async (...args) => {
-      const response = await originalFetch(...args);
-
-      // Só faz logout se for uma resposta 401 de uma rota da API
-      if (response.status === 401 && isAuthenticated && args[0]?.toString().includes('/api/')) {
-        console.log('Token expirado ou inválido, fazendo logout...');
-        logout();
+    void checkAuth();
+    const onSsoToken = (event: Event) => {
+      const nextToken = (event as CustomEvent<{ token?: string }>).detail?.token;
+      if (typeof nextToken === 'string' && nextToken) {
+        setToken(nextToken);
+        void checkAuth(nextToken);
       }
-
-      return response;
     };
+    window.addEventListener('ruptur-sso-token', onSsoToken);
+    return () => {
+      window.removeEventListener('ruptur-sso-token', onSsoToken);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
+  }, [checkAuth, setToken]);
+
+  useEffect(() => {
+    const rawFetch = window.fetch.bind(window);
+    originalFetchRef.current = rawFetch;
+    window.fetch = createSessionFetchInterceptor({
+      originalFetch: rawFetch,
+      getIsAuthenticated: () => isAuthenticatedRef.current,
+      getToken: () => tokenRef.current,
+      onConfirmedInvalidSession: () => {
+        console.log('Sessão expirada ou revogada pelo servidor, encerrando...');
+        logoutSilentRef.current();
+      },
+      onRefreshedToken: (refreshed) => {
+        setToken(refreshed);
+      },
+      apiBaseUrl: API_BASE_URL,
+    });
 
     return () => {
-      window.fetch = originalFetch;
+      window.fetch = rawFetch;
     };
-  }, [isAuthenticated, logout]);
+  }, [setToken]);
 
   const value: AuthContextType = {
     user,
@@ -154,7 +234,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
     isAuthenticated,
     isLoading,
     login,
-    logout,
+    logout: () => logout(false),
     checkAuth,
     setUser,
     setToken,

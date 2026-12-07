@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { sortSessionsStable } from './sessionStability';
 
 const prisma = new PrismaClient();
 
@@ -39,12 +40,12 @@ export class WhatsAppSessionService {
 
     const sessions = await prisma.whatsAppSession.findMany({
       where,
-      orderBy: { atualizadoEm: 'desc' }
+      orderBy: [{ criadoEm: 'asc' }, { name: 'asc' }]
     });
 
     console.log('📋 WhatsAppSessionService.getAllSessions - sessões encontradas:', sessions.length);
 
-    return sessions.map(session => ({
+    return sortSessionsStable(sessions.map(session => ({
       name: session.name,
       displayName: session.displayName || session.name,
       status: session.status,
@@ -66,7 +67,7 @@ export class WhatsAppSessionService {
       assignedWorker: session.assignedWorker,
       tenantId: session.tenantId,
       quepasaToken: session.quepasaToken
-    }));
+    })));
   }
 
   static async getSession(name: string, tenantId?: string) {

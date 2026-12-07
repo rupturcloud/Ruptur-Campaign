@@ -83,15 +83,27 @@ export class ContactService {
     }
     const raw = String(phone).trim();
 
+    // Preservar identificadores @lid de privacidade do WhatsApp sem corromper com DDI +55
+    const lidMatch = raw.match(/^(\d+)@lid$/i);
+    if (lidMatch) {
+      return `${lidMatch[1]}@lid`;
+    }
+
+    // Normalizar JIDs @s.whatsapp.net mantendo compatibilidade E.164
+    const jidMatch = raw.match(/^(\d+)@s\.whatsapp\.net$/i);
+    const candidateInput = jidMatch ? `+${jidMatch[1]}` : raw;
+
     // 1. Tentar parse padr?o BR
-    let phoneNumber = parsePhoneNumberFromString(raw, 'BR');
+    let phoneNumber = parsePhoneNumberFromString(candidateInput, 'BR');
 
     // 2. Se falhar, tentar com prefixo + ou +55
     if (!phoneNumber || !phoneNumber.isValid()) {
-      const digits = raw.replace(/\D/g, '');
+      const digits = candidateInput.replace(/\D/g, '');
       if (digits.length >= 10 && digits.length <= 13) {
         const candidate = digits.startsWith('55') ? `+${digits}` : `+55${digits}`;
         phoneNumber = parsePhoneNumberFromString(candidate, 'BR');
+      } else if (digits.length >= 14 && digits.length <= 15) {
+        phoneNumber = parsePhoneNumberFromString(`+${digits}`);
       }
     }
 
@@ -100,7 +112,7 @@ export class ContactService {
     }
 
     // 3. Fallback resiliente para n?meros nacionais de 10 a 13 d?gitos
-    const digits = raw.replace(/\D/g, '');
+    const digits = candidateInput.replace(/\D/g, '');
     if (digits.length >= 10 && digits.length <= 13) {
       return digits.startsWith('55') ? `+${digits}` : `+55${digits}`;
     }
