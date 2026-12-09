@@ -3,45 +3,42 @@
 @tailwind utilities;
 
 :root {
-  /* Cores principais da Astra Online */
-  --astra-dark-blue: #1e3a5f;
-  --astra-light-blue: #4a9eff;
-  --astra-cyan: #00d4ff;
+  /* Ruptur Identity + Paper-Fog Soft Light Palette */
+  --astra-dark-blue: #1e7d55;
+  --astra-light-blue: #39d9bd;
+  --astra-cyan: #39d9bd;
 
-  /* Cores principais baseadas na Astra */
-  --primary-blue: #1e3a5f;
-  --primary-blue-dark: #162d47;
-  --primary-blue-light: #4a9eff;
+  --primary-blue: #1e7d55;
+  --primary-blue-dark: #176645;
+  --primary-blue-light: #39d9bd;
 
-  /* Cores do sidebar usando a paleta Astra */
-  --sidebar-bg: linear-gradient(135deg, #1e3a5f 0%, #2a4a6b 100%);
-  --sidebar-hover: rgba(74, 158, 255, 0.15);
-  --sidebar-active: rgba(74, 158, 255, 0.25);
+  /* Sidebar alinhada ao dark-coal Ruptur */
+  --sidebar-bg: linear-gradient(160deg, #101414 0%, #171d1c 100%);
+  --sidebar-hover: rgba(57, 217, 189, 0.12);
+  --sidebar-active: rgba(57, 217, 189, 0.22);
 
-  /* Cores de fundo */
-  --bg-primary: #f8fafc;
-  --bg-secondary: #ffffff;
-  --bg-card: #ffffff;
+  /* Superficies Paper-Fog anti-ofuscamento */
+  --bg-primary: #e2e5dc;
+  --bg-secondary: #d7dcd0;
+  --bg-card: #eceee7;
 
-  /* Cores de texto */
-  --text-primary: #1e293b;
-  --text-secondary: #64748b;
-  --text-muted: #94a3b8;
+  /* Texto de alto contraste WCAG AA+ */
+  --text-primary: #171d1c;
+  --text-secondary: #46524f;
+  --text-muted: #55635f;
 
-  /* Cores de estado */
-  --success: #10b981;
-  --warning: #f59e0b;
-  --error: #ef4444;
+  --success: #156e48;
+  --warning: #855d0e;
+  --error: #a51d34;
 
-  /* Sombras */
-  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  --shadow-sm: 0 1px 2px 0 rgb(16 20 20 / 0.06);
+  --shadow-md: 0 4px 6px -1px rgb(16 20 20 / 0.09), 0 2px 4px -2px rgb(16 20 20 / 0.06);
+  --shadow-lg: 0 10px 15px -3px rgb(16 20 20 / 0.1), 0 4px 6px -4px rgb(16 20 20 / 0.06);
 
-  /* Bordas */
   --border-radius: 12px;
   --border-radius-sm: 8px;
-  --border-color: #e2e8f0;
+  --border-color: #c1c7ba;
+  color-scheme: light;
 }
 
 body {
@@ -51,16 +48,15 @@ body {
   line-height: 1.6;
 }
 
-/* Utilitários customizados usando cores da Astra */
 .btn-primary {
   background-color: var(--astra-dark-blue);
-  @apply hover:bg-opacity-90 text-white font-medium py-2.5 px-4 rounded-lg transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2;
-  box-shadow: 0 1px 3px rgba(30, 58, 95, 0.2);
+  @apply text-[#f3f5ef] font-medium py-2.5 px-4 rounded-lg transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2;
+  box-shadow: 0 1px 3px rgba(23, 29, 28, 0.18);
 }
 
 .btn-primary:hover {
   background-color: var(--primary-blue-dark);
-  box-shadow: 0 4px 8px rgba(30, 58, 95, 0.3);
+  box-shadow: 0 4px 8px rgba(23, 29, 28, 0.22);
 }
 
 .btn-primary:focus {
@@ -68,21 +64,29 @@ body {
 }
 
 .btn-secondary {
-  @apply bg-white hover:bg-gray-50 text-gray-700 font-medium py-2.5 px-4 rounded-lg border border-gray-300 transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2;
+  background-color: #eceee7;
+  color: #171d1c;
+  border-color: #aeb6a8;
+  @apply hover:bg-[#d7dcd0] font-medium py-2.5 px-4 rounded-lg border transition-colors duration-200 focus:outline-none focus:ring-2 focus:ring-[#1e7d55] focus:ring-offset-2;
 }
 
 .card {
-  @apply bg-white rounded-xl shadow-sm border border-gray-100 p-6;
+  background-color: #eceee7;
+  border-color: #c1c7ba;
+  @apply rounded-xl shadow-sm border p-6;
 }
 
 .input-field {
-  @apply w-full px-4 py-3 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:border-transparent transition-all duration-200;
+  background-color: #f1f3ed;
+  border-color: #aeb6a8;
+  color: #171d1c;
+  @apply w-full px-4 py-3 border rounded-lg focus:outline-none focus:ring-2 focus:border-transparent transition-all duration-200;
   focus-ring-color: var(--astra-dark-blue);
 }
 
 .input-field:focus {
   border-color: var(--astra-dark-blue);
-  box-shadow: 0 0 0 2px rgba(30, 58, 95, 0.2);
+  box-shadow: 0 0 0 2px rgba(30, 125, 85, 0.22);
 }
 
 .sidebar-item {
@@ -93,7 +97,41 @@ body {
   @apply text-white bg-white/20;
 }
 
-/* Animações suaves */
+/* Ruptur Paper-Fog anti-glare normalization across legacy utility classes */
+.bg-white:not([data-qr-safe]):not(img) {
+  background-color: #eceee7 !important;
+}
+.bg-slate-50,
+.bg-gray-50 {
+  background-color: #e2e5dc !important;
+}
+.bg-slate-100,
+.bg-gray-100 {
+  background-color: #d7dcd0 !important;
+}
+.hover\:bg-gray-50:hover,
+.hover\:bg-slate-50:hover,
+.hover\:bg-white:hover {
+  background-color: #d7dcd0 !important;
+}
+.border-gray-100,
+.border-gray-200,
+.border-slate-100,
+.border-slate-200 {
+  border-color: #c1c7ba !important;
+}
+.text-gray-400,
+.text-slate-400 {
+  color: #46524f !important;
+}
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+textarea,
+select {
+  background-color: #f1f3ed;
+  border-color: #aeb6a8;
+  color: #171d1c;
+}
+
 .fade-in {
   animation: fadeIn 0.3s ease-in-out;
 }
@@ -103,25 +141,23 @@ body {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* Scrollbar personalizada */
 ::-webkit-scrollbar {
   width: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #f1f5f9;
+  background: #d7dcd0;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #9ca598;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #6f7a71;
 }
 
-/* Garantir que a navegação sempre apareça */
 .sidebar-navigation {
   position: fixed !important;
   top: 0;
@@ -131,7 +167,7 @@ body {
 }
 
 .main-content {
-  margin-left: 80px; /* Largura da sidebar */
+  margin-left: 80px;
 }
 
 @media (max-width: 640px) {
