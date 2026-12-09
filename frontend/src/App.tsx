@@ -98,7 +98,7 @@ function AppContent() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-[#e2e5dc] text-[#171d1c]">
       <Navigation />
 
       <main className="main-content flex-1 flex flex-col">

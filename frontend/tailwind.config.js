@@ -8,15 +8,15 @@ export default {
     extend: {
       colors: {
         brand: {
-          primary: "#233e4f",
-          secondary: "#8ad0f3",
+          primary: "#1e7d55",
+          secondary: "#39d9bd",
         },
         ui: {
-          bg: "#f6f8f9",
-          panel: "#ffffff",
-          border: "#d9e0e4",
-          text: "#1b1b1b",
-          sub: "#4f5b67",
+          bg: "#e2e5dc",
+          panel: "#eceee7",
+          border: "#c1c7ba",
+          text: "#171d1c",
+          sub: "#46524f",
         },
       },
       borderRadius: {
